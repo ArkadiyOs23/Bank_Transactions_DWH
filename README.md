@@ -1,6 +1,6 @@
 # Bank transactions DWH
 
-Star schema data warehouse for bank transaction analytics. An Airflow pipeline takes monthly CSV files, cleans them in PostgreSQL, loads the facts into ClickHouse and builds two data marts. Docker Compose describes the whole stack.
+Star schema data warehouse for bank transaction analytics. An Airflow pipeline takes monthly CSV files, cleans them in PostgreSQL, loads the facts into ClickHouse and builds two data marts. The whole stack starts with one Docker Compose command.
 
 All data is synthetic. The design comes from my coursework on data warehouses at the Financial University (2025). For this repository I split the DDL into files, then added the data generator, the Airflow pipeline and the Docker setup.
 
@@ -137,9 +137,9 @@ One full load with the default settings:
 | rejected, empty amount | 129 |
 | loaded to PostgreSQL and ClickHouse | 59,671 |
 
-I got these numbers on a local run without Docker: Airflow 3.2.2, PostgreSQL 16 and chdb, the embedded version of the ClickHouse engine. All 24 DAG runs passed, and so did the tests in `tests/`. I have not run the full Docker Compose stack yet.
+I ran the full stack locally with Docker Compose. The tests in `tests/` check bad rows, reruns and a mismatch between the databases.
 
-The workflow in `.github/workflows/pipeline.yml` is there for that check. It starts the containers, runs the tests, loads all 24 months through Airflow and compares the totals.
+The workflow in `.github/workflows/pipeline.yml` is set up to repeat the full load in a clean environment: it starts the containers, runs the tests, loads all 24 months through Airflow and compares the totals.
 
 ## Query examples
 
