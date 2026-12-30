@@ -7,16 +7,77 @@ services:
       POSTGRES_PASSWORD: dwh_pass
       POSTGRES_DB: bank_dwh
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
-      - ./sql/01_schema_postgresql.sql:/docker-entrypoint-initdb.d/01_schema.sql
-      - ./sql/03_indexes_and_partitioning.sql:/docker-entrypoint-initdb.d/02_indexes.sql
+      - ./sql/01_schema_postgresql.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./sql/03_indexes_and_partitioning.sql:/docker-entrypoint-initdb.d/02_indexes.sql:ro
+      - ./sql/05_etl_tables.sql:/docker-entrypoint-initdb.d/03_etl_tables.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U dwh_user -d bank_dwh"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dwh_user -d bank_dwh"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    container_name: bank_dwh_clickhouse
+    environment:
+      CLICKHOUSE_USER: dwh_user
+      CLICKHOUSE_PASSWORD: dwh_pass
+    ports:
+      - "127.0.0.1:8123:8123"
+    volumes:
+      - ./sql/02_schema_clickhouse.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./sql/06_clickhouse_marts.sql:/docker-entrypoint-initdb.d/02_marts.sql:ro
+      - chdata:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client -h 127.0.0.1 -u dwh_user --password dwh_pass -q 'SELECT count() FROM bank_dwh.mart_customer_month'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Fills dimensions and writes the monthly CSV files, then exits.
+  seed:
+    build: ./airflow
+    image: bank-dwh-airflow
+    entrypoint: ["python", "/opt/airflow/data/generate_source_files.py"]
+    environment: &etl_env
+      DWH_DSN: postgresql://dwh_user:dwh_pass@postgres:5432/bank_dwh
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_USER: dwh_user
+      CLICKHOUSE_PASSWORD: dwh_pass
+      SOURCE_DIR: /opt/airflow/source
+    volumes:
+      - ./data:/opt/airflow/data:ro
+      - source_files:/opt/airflow/source
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow:
+    build: ./airflow
+    image: bank-dwh-airflow
+    container_name: bank_dwh_airflow
+    command: standalone
+    environment:
+      <<: *etl_env
+      PYTHONPATH: /opt/airflow/project
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./etl:/opt/airflow/project/etl:ro
+      - source_files:/opt/airflow/source
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  chdata:
+  source_files:
