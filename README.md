@@ -1,91 +1,51 @@
-# Bank Transactions DWH — хранилище данных для анализа банковских транзакций (OLAP)
+# Bank transactions DWH
 
-![PostgreSQL](https://img.shields.io/badge/DB-PostgreSQL_16-336791)
-![ClickHouse](https://img.shields.io/badge/DB-ClickHouse-yellow)
-![Python](https://img.shields.io/badge/Python-3.11-blue)
-![License](https://img.shields.io/badge/license-MIT-lightgrey)
+Star schema data warehouse for bank transaction analytics. The repository has the PostgreSQL schema, a ClickHouse version of the fact table, a sample data generator and OLAP queries. You can run the PostgreSQL part locally with Docker Compose.
 
-Проект хранилища данных (DWH) на основе схемы «звезда» для анализа финансовых
-операций банка — с рабочим демо: DDL-скрипты схемы, генератор синтетических
-данных и аналитические запросы, которые можно запустить у себя от начала до
-конца.
+All data is synthetic. The design comes from my coursework on data warehouses at the Financial University (2025). For this repository I split the DDL into files and added the data generator and the Docker setup.
 
-Модель данных, архитектура ETL-процессов и сравнение технологий в этом
-репозитории взяты из моей курсовой работы («Проектирование хранилища данных
-для анализа финансовых операций банка с применением OLAP-технологий»,
-Финансовый университет при Правительстве РФ, 2025) — подробнее в разделе
-[Происхождение проекта](#происхождение-проекта). Что делает репозиторий
-больше, чем просто оформленная курсовая: реально рабочий DDL, генератор
-данных на Faker, который на самом деле заполняет схему, и docker-compose,
-позволяющий поднять весь стенд парой команд. Реальных банковских данных
-здесь нет — каждая строка синтетическая.
+Stack: PostgreSQL 16, ClickHouse, Python 3.11 (Faker), Docker Compose.
 
-## Бизнес-задача
+## Why a separate warehouse
 
-Банки ведут операционную деятельность на OLTP-системах (АБС, карточный
-процессинг, CRM), заточенных под быструю обработку множества мелких
-транзакций. Эти же системы плохо подходят для аналитических вопросов —
-«какой объём операций по каналам за квартал», «кто топ-клиенты по
-обороту», «какая доля активности ушла в мобильное приложение» — потому что
-сканирование и агрегация миллионов строк ради такого запроса конкурирует с
-основной задачей системы: обрабатывать транзакции клиентов в реальном
-времени. Хранилище данных разделяет эти две нагрузки: консолидирует данные
-из нескольких операционных систем в структуру, спроектированную именно под
-тяжёлые, агрегирующие запросы, которые реально выполняют аналитики.
+A bank's core systems handle many small transactions. Questions like "what was the volume by channel last quarter" scan millions of rows and compete with that work. The warehouse moves these queries to tables built for reading.
 
-## Архитектура
-
-Три слоя, каждый решает свою задачу:
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Sources["Источники"]
-        ABS[АБС]
+    subgraph Sources
+        ABS[Core banking]
         CRM[CRM]
-        DBO["Логи интернет- и мобильного банка"]
-        CARD["Карточный процессинг"]
-        EXT["Внешние источники: KYC, БКИ"]
+        DBO["Internet and mobile bank logs"]
+        CARD["Card processing"]
+        EXT["External sources"]
     end
-    Sources --> ETL["ETL на Airflow\nPython + SQL"]
-    ETL --> STG[("PostgreSQL\nstaging + измерения")]
-    STG --> DWH[("ClickHouse\nfact_transactions, партиционировано")]
-    DWH --> BI["Power BI / Apache Superset"]
+    Sources --> ETL["ETL (Airflow, Python, SQL)"]
+    ETL --> STG[("PostgreSQL<br>staging and dimensions")]
+    STG --> DWH[("ClickHouse<br>fact_transactions")]
+    DWH --> BI["Power BI / Superset"]
     STG --> BI
 ```
 
-| Слой | Технология | Роль |
-|---|---|---|
-| Хранение | PostgreSQL | Staging-зона и таблицы измерений — транзакционные обновления, ссылочная целостность, обработка SCD |
-| Хранение | ClickHouse | Факт-таблица в промышленном масштабе — колоночное хранение, партиционирование MergeTree, быстрая агрегация по сотням миллионов строк |
-| Интеграция | Apache Airflow + Python/SQL | Оркестрирует ночной (и, при необходимости, внутридневной) ETL: извлечение из источников, очистка и приведение к единому виду в staging, загрузка сначала измерений, затем фактов |
-| Аналитика | Power BI (бизнес-пользователи) / Apache Superset (технические аналитики, открытый код, хорошая поддержка ClickHouse) | Дашборды и ad-hoc OLAP: slice, dice, drill-down, drill-through |
+This is the target design. The repository implements the schemas, the indexes, the sample data load into PostgreSQL and the queries. The Airflow pipeline is described but not coded, and Docker Compose starts PostgreSQL only.
 
-**Почему PostgreSQL *и* ClickHouse, а не что-то одно:** PostgreSQL даёт
-полные транзакционные гарантии для данных, которые меняются (клиентские
-записи, статус счёта) — это важно для корректности, но не требует
-скорости на больших объёмах. ClickHouse даёт почти мгновенную агрегацию по
-факт-таблице, которая только пополняется и может вырасти до миллиардов
-строк — но транзакционность там поддерживается лишь частично (eventual
-consistency на вставке), и для данных, которые обновляются, эта СУБД не
-подходит. ETL сначала грузит staging и измерения в PostgreSQL, затем
-переносит факт-таблицу в ClickHouse.
+I use two databases in the design for different jobs. Customer and account records change, so they sit in PostgreSQL with transactions and foreign keys. The fact table only grows, so ClickHouse stores it by column and partitions it by month for fast aggregation.
 
-## Модель данных
+## Data model
 
-Схема «звезда» по Кимбеллу: одна факт-таблица (`fact_transactions`) в
-окружении шести измерений, каждое из которых достижимо из факт-таблицы
-одним джойном.
+One fact table and six dimensions, following Kimball. Each dimension is one join away from the fact table.
 
 ```mermaid
 erDiagram
-    DIM_CUSTOMER ||--o{ FACT_TRANSACTIONS : "совершает"
-    DIM_DATE ||--o{ FACT_TRANSACTIONS : "происходит"
-    DIM_ACCOUNT ||--o{ FACT_TRANSACTIONS : "используется в"
-    DIM_CHANNEL ||--o{ FACT_TRANSACTIONS : "через"
-    DIM_TRANSACTION_TYPE ||--o{ FACT_TRANSACTIONS : "классифицируется как"
-    DIM_PRODUCT ||--o{ FACT_TRANSACTIONS : "относится к"
-    DIM_CUSTOMER ||--o{ DIM_ACCOUNT : "владеет"
-    DIM_PRODUCT ||--o{ DIM_ACCOUNT : "тип продукта"
+    DIM_CUSTOMER ||--o{ FACT_TRANSACTIONS : "makes"
+    DIM_DATE ||--o{ FACT_TRANSACTIONS : "happens on"
+    DIM_ACCOUNT ||--o{ FACT_TRANSACTIONS : "used in"
+    DIM_CHANNEL ||--o{ FACT_TRANSACTIONS : "through"
+    DIM_TRANSACTION_TYPE ||--o{ FACT_TRANSACTIONS : "classified as"
+    DIM_PRODUCT ||--o{ FACT_TRANSACTIONS : "relates to"
+    DIM_CUSTOMER ||--o{ DIM_ACCOUNT : "owns"
+    DIM_PRODUCT ||--o{ DIM_ACCOUNT : "product type"
 
     DIM_CUSTOMER {
         int customer_id PK
@@ -148,182 +108,70 @@ erDiagram
     }
 ```
 
-### Почему «звезда», а не «снежинка»
+I chose a star over a snowflake because these dimensions are small and flat, so splitting them would add joins without saving much space.
 
-| Критерий | Звезда | Снежинка |
-|---|---|---|
-| Нормализация измерений | Денормализованы (одна таблица на измерение) | Нормализованы, разбиты на подтаблицы по иерархиям |
-| Сложность запросов | Низкая — один join на измерение | Выше — несколько join на измерение |
-| Производительность чтения | Выше (меньше соединений) | Может быть ниже на сложных запросах |
-| Понятность для аналитиков | Высокая | Ниже |
-| Область применения | Большинство BI-кейсов с умеренными по размеру справочниками | Сложные иерархические справочники, когда критично экономить место |
+`dim_customer` can change over time (for example, the segment). The design calls for SCD type 2, with a new row for each change. The demo stores only the current state. Adding `valid_from`, `valid_to` and `is_current` is the next step.
 
-Банковские измерения здесь (клиенты, счета, каналы) достаточно небольшие
-и плоские, чтобы «звезда» выигрывала и по простоте запросов, и по скорости
-чтения — стандартный выбор для такой нагрузки.
+## Partitioning and indexes
 
-### Зачем вообще разделять OLTP и OLAP
+- PostgreSQL has indexes on `date_id`, `customer_id` and `account_id`, the columns used in filters and joins. `sql/03_indexes_and_partitioning.sql` also shows monthly range partitioning as a commented example.
+- The ClickHouse table uses `PARTITION BY toYYYYMM(date)` and `ORDER BY (date, customer_id)`.
+- Foreign keys stay on the fact table because the demo is small and they catch load errors. At bank scale I would drop them and check references during the load.
 
-| | OLTP | OLAP |
-|---|---|---|
-| Цель | Обработка отдельных транзакций в реальном времени | Анализ больших объёмов исторических данных, получение инсайтов |
-| Нагрузка | Частые небольшие операции (INSERT/UPDATE) | Редкие тяжёлые запросы на чтение/агрегацию |
-| Структура | Нормализованная (3НФ) — минимум дублирования | Денормализованная (звезда/снежинка) — оптимизирована под чтение |
-| Время отклика | Миллисекунды на транзакцию | Секунды-минуты на запрос — это нормально |
-| Глубина истории | Дни-месяцы | Годы-десятилетия |
-| Типичные СУБД | PostgreSQL, Oracle, MySQL | ClickHouse, Greenplum, Vertica |
+## Planned ETL
 
-### Медленно меняющиеся измерения (SCD)
+1. Extract data from the source systems into staging without changes.
+2. Remove duplicates by business key, normalize currency codes, calculate `date_id` and reject rows that have no matching dimension.
+3. Load dimensions first, then facts in batches. Save the load time and row count so a failed run can restart without duplicates.
 
-Атрибуты клиента и счёта меняются со временем (сегмент клиента, статус
-счёта). `dim_customer` — измерение, чувствительное к SCD в этой модели:
-дизайн поддерживает SCD второго типа (новая строка на каждое изменение, с
-границами периода действия), чтобы исторические транзакции оставались
-связаны с тем состоянием клиента, которое было актуально на момент
-операции — это важно для отчётности на произвольную дату в прошлом. В
-этом демо генератор загружает только текущее состояние; расширение
-`dim_customer` колонками `valid_from`/`valid_to`/`is_current` — логичный
-следующий шаг для полного хранения истории.
+## Query example
 
-### Партиционирование и индексы
+`sql/04_analytical_queries.sql` has 10 queries: slice, dice, drill-down, drill-through, pivot and window functions. I ran them on generated data with 500 customers and 20,000 transactions for 2024 and 2025.
 
-- **PostgreSQL**: декларативное `PARTITION BY RANGE` по `transaction_time`
-  (помесячные партиции), чтобы архивирование старых данных было операцией
-  `DETACH PARTITION`, а не медленным построчным удалением. См.
-  `sql/03_indexes_and_partitioning.sql`.
-- **ClickHouse**: `PARTITION BY toYYYYMM(date)` — встроенный механизм
-  движка `MergeTree`, в сочетании с `ORDER BY (date, customer_id)` для
-  быстрых выборок по диапазону.
-- Индексы добавлены точечно — на `date_id`, `customer_id`, `account_id` —
-  на колонки, которые реально участвуют в `WHERE`/`JOIN`. Индексировать
-  каждую колонку факт-таблицы бессмысленно: это замедляет массовую
-  загрузку без выигрыша на чтении.
-- **Компромисс с FOREIGN KEY**: в этом демо внешние ключи на
-  `fact_transactions` в PostgreSQL сохранены (они ловят ошибки загрузки на
-  раннем этапе, а объём демо-данных слишком мал, чтобы издержки на записи
-  были заметны). В реальном банковском масштабе стандартная практика —
-  убрать FK с факт-таблицы и обеспечивать ссылочную целостность
-  процедурно на уровне ETL (сначала грузить измерения, затем факты,
-  которые на них ссылаются) — это снимает узкое место проверки
-  ограничений при массовой вставке. ClickHouse вообще не поддерживает FK
-  — по тем же соображениям.
-
-## ETL-процесс
-
-Ночная пакетная загрузка (при необходимости — с внутридневными
-инкрементальными догрузками для более свежих данных), оркестрируется
-Apache Airflow, реализована на Python + SQL:
-
-1. **Extract (извлечение)** — выгрузка из АБС (ночной дамп по SQL), CRM
-   (API/реплика), логов интернет- и мобильного банка (SFTP, CSV/JSON),
-   карточного процессинга (поток сообщений/файлы), внешних источников
-   (REST API). Всё сначала попадает в staging-зону без изменений.
-2. **Transform (преобразование)** — дедупликация по бизнес-ключу, парсинг
-   XML/JSON в табличный вид, нормализация кодов валют (ISO 4217) и
-   единиц измерения, обогащение (вычисление `date_id` из timestamp,
-   определение отрасли по ИНН), проверка ссылочной целостности
-   относительно измерений (отклонение или пометка «сиротских» записей),
-   генерация суррогатных ключей.
-3. **Load (загрузка)** — сначала upsert измерений (включая обработку SCD
-   для `dim_customer`), затем массовая загрузка фактов (`COPY` в
-   PostgreSQL, batch insert в ClickHouse), с фиксацией метаданных
-   загрузки (`last_etl_time`, число строк), чтобы упавший запуск можно
-   было безопасно перезапустить без дублей — транзакции дедуплицируются
-   по уникальному бизнес-ключу из АБС.
-
-Зачем Airflow: сам он данные не трансформирует, но планирует задачи,
-отслеживает зависимости как DAG, повторяет попытки при сбое и даёт
-веб-интерфейс для мониторинга запусков — стандартный способ превратить
-самописный Python/SQL-пайплайн в управляемый процесс, а не набор
-cron-задач.
-
-## Примеры запросов и результаты
-
-В `sql/04_analytical_queries.sql` — 10 запросов; все были прогнаны на
-сгенерированных тестовых данных (500 клиентов, 20 000 транзакций,
-2024–2025), чтобы убедиться, что они реально работают. Два примера:
-
-**Объём и оборот по каналам обслуживания за октябрь 2025** (агрегация —
-slice + dice):
+Volume by channel, October 2025:
 
 | channel | transaction_count | total_amount |
 |---|---|---|
-| POS Terminal | 161 | 1 848 031,71 |
-| ATM | 191 | 1 788 768,77 |
-| Internet Banking | 162 | 1 684 878,96 |
-| Mobile App | 156 | 1 469 787,86 |
-| Branch | 179 | 1 401 512,87 |
+| POS Terminal | 161 | 1,848,031.71 |
+| ATM | 191 | 1,788,768.77 |
+| Internet Banking | 162 | 1,684,878.96 |
+| Mobile App | 156 | 1,469,787.86 |
+| Branch | 179 | 1,401,512.87 |
 
-**Топ-5 клиентов по обороту за 2025 год** (оконная функция —
-`RANK() OVER`):
+The amounts are random. They show that the query works and say nothing about real banks.
 
-| full_name | segment | total_amount | rnk |
-|---|---|---|---|
-| Остап Фролович Князев | Mass Market | 831 911,77 | 1 |
-| Твердислав Измаилович Некрасов | Corporate | 700 836,79 | 2 |
-| Якушева Евгения Афанасьевна | VIP | 563 641,94 | 3 |
-| Мартынова Элеонора Павловна | Mass Market | 549 898,13 | 4 |
-| Соболев и партнеры | Mass Affluent | 540 349,54 | 5 |
-
-(Цифры получены на случайно сгенерированных синтетических данных —
-повторный запуск генератора даст другие значения: фиксированный random
-seed гарантирует воспроизводимость структуры, а не конкретных цифр при
-другом объёме данных.)
-
-## Структура репозитория
-
-```
-sql/
-  01_schema_postgresql.sql        — DDL схемы «звезда» (6 измерений + факт-таблица)
-  02_schema_clickhouse.sql        — вариант факт-таблицы под ClickHouse (MergeTree, партиционирование)
-  03_indexes_and_partitioning.sql — стратегия индексирования + партиционирование PostgreSQL
-  04_analytical_queries.sql       — 10 OLAP-запросов: агрегация, drill-down,
-                                     ранжирование, pivot, drill-through, оконные функции
-data/
-  generate_sample_data.py         — генератор синтетических данных (Faker), полностью рабочий
-docker-compose.yml                 — поднимает PostgreSQL с уже применённой схемой
-```
-
-## Быстрый старт
+## How to run
 
 ```bash
-git clone <ссылка-на-этот-репозиторий>
+git clone https://github.com/ArkadiyOs23/Bank_Transactions_DWH.git
 cd Bank_Transactions_DWH
 
-# 1. Поднять PostgreSQL с уже применённой схемой
+# start PostgreSQL with the schema
 docker compose up -d
 
-# 2. Установить зависимости генератора
+# generate sample data
 pip install psycopg2-binary faker
-
-# 3. Заполнить синтетическими данными
 python data/generate_sample_data.py \
     --dsn "postgresql://dwh_user:dwh_pass@localhost:5432/bank_dwh" \
     --customers 500 --transactions 20000
 
-# 4. Выполнить аналитические запросы
+# run the queries
 psql "postgresql://dwh_user:dwh_pass@localhost:5432/bank_dwh" -f sql/04_analytical_queries.sql
 ```
 
-Скрипт для ClickHouse (`sql/02_schema_clickhouse.sql`) приведён как
-эталонный дизайн факт-таблицы в промышленном масштабе; docker-compose в
-этом демо разворачивает только PostgreSQL-путь целиком, поскольку
-поднимать кластер ClickHouse ради локального демо избыточно.
+## Files
 
-## Происхождение проекта
+```
+sql/01_schema_postgresql.sql          star schema: 6 dimensions and the fact table
+sql/02_schema_clickhouse.sql          fact table for ClickHouse (MergeTree)
+sql/03_indexes_and_partitioning.sql   indexes and partitioning
+sql/04_analytical_queries.sql         OLAP queries
+data/generate_sample_data.py          sample data generator
+docker-compose.yml                    PostgreSQL with the schema
+```
 
-Модель данных (схема «звезда», дизайн SCD), архитектура ETL, сравнение
-PostgreSQL/ClickHouse и аналитические запросы в
-`sql/04_analytical_queries.sql` — из моей курсовой работы
-«Проектирование хранилища данных для анализа финансовых операций банка с
-применением OLAP-технологий» (дисциплина «Хранилища данных», Финансовый
-университет при Правительстве Российской Федерации, 2025). Этот
-репозиторий добавляет: приведённый в порядок, рабочий DDL, разбитый на
-логические файлы; генератор синтетических данных
-(`data/generate_sample_data.py`); настройку docker-compose; и этот
-README — превращая дизайн из курсовой в то, что можно склонировать и
-сразу запустить.
+Comments in the SQL and Python files are in Russian.
 
-## Лицензия
+## License
 
-MIT — см. [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
