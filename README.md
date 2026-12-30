@@ -1,6 +1,6 @@
 # Bank transactions DWH
 
-Star schema data warehouse for bank transaction analytics. An Airflow pipeline takes monthly CSV files, cleans them in PostgreSQL, loads the facts into ClickHouse and builds two data marts. The whole stack starts with one Docker Compose command.
+Star schema data warehouse for bank transaction analytics. An Airflow pipeline takes monthly CSV files, cleans them in PostgreSQL, loads the facts into ClickHouse and builds two data marts. Docker Compose describes the whole stack.
 
 All data is synthetic. The design comes from my coursework on data warehouses at the Financial University (2025). For this repository I split the DDL into files, then added the data generator, the Airflow pipeline and the Docker setup.
 
@@ -137,7 +137,9 @@ One full load with the default settings:
 | rejected, empty amount | 129 |
 | loaded to PostgreSQL and ClickHouse | 59,671 |
 
-GitHub Actions repeats this on every push. It starts the containers, runs the tests, loads all 24 months through Airflow and compares the totals.
+I got these numbers on a local run without Docker: Airflow 3.2.2, PostgreSQL 16 and chdb, the embedded version of the ClickHouse engine. All 24 DAG runs passed, and so did the tests in `tests/`. I have not run the full Docker Compose stack yet.
+
+The workflow in `.github/workflows/pipeline.yml` is there for that check. It starts the containers, runs the tests, loads all 24 months through Airflow and compares the totals.
 
 ## Query examples
 
@@ -173,7 +175,7 @@ cd Bank_Transactions_DWH
 docker compose up -d --build
 ```
 
-Open http://localhost:8080 to watch the DAG. It starts by itself and loads all 24 months in a few minutes. The web page has no login, so Compose opens the ports on localhost only.
+Open http://localhost:8080 to watch the DAG. It starts by itself and loads the 24 months one by one. The web page has no login, so Compose opens the ports on localhost only.
 
 ```bash
 # load history
@@ -205,6 +207,7 @@ sql/06_clickhouse_marts.sql           dimension copies and data marts
 data/generate_source_files.py         monthly CSV files for the pipeline
 data/generate_sample_data.py          sample data generator for PostgreSQL
 tests/                                ETL tests and the final check
+.github/workflows/pipeline.yml        full check in Docker
 requirements-dev.txt                  packages for running the tests
 airflow/Dockerfile                    Airflow image with database drivers
 docker-compose.yml                    PostgreSQL, ClickHouse and Airflow
