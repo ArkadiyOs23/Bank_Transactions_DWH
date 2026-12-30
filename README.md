@@ -139,7 +139,7 @@ One full load with the default settings:
 
 I ran the full stack locally with Docker Compose. The tests in `tests/` check bad rows, reruns and a mismatch between the databases.
 
-The workflow in `.github/workflows/pipeline.yml` is set up to repeat the full load in a clean environment: it starts the containers, runs the tests, loads all 24 months through Airflow and compares the totals.
+The workflow in `.github/workflows/pipeline.yml` repeats the full load in a clean environment when you start it by hand in the Actions tab: it starts the containers, runs the tests, loads all 24 months through Airflow and compares the totals.
 
 ## Query examples
 
