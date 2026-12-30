@@ -2,15 +2,16 @@
 -- Bank Transactions DWH — схема ClickHouse (аналитический слой фактов)
 --
 -- Роль в архитектуре: ClickHouse хранит fact_transactions в промышленном
--- масштабе и обслуживает тяжёлые агрегирующие запросы (см.
--- 04_analytical_queries.sql). Измерения достаточно небольшие, поэтому их
--- обычно читают из PostgreSQL или зеркалируют в ClickHouse как таблицы
--- типа Dictionary; здесь показана только факт-таблица, поскольку именно
--- на ней выбор движка имеет значение.
+-- масштабе и обслуживает тяжёлые агрегирующие запросы. Копии измерений и
+-- витрины лежат в 06_clickhouse_marts.sql, загрузку выполняет DAG
+-- dags/bank_dwh_monthly.py.
 -- =============================================================================
 
-CREATE TABLE fact_transactions
+CREATE DATABASE IF NOT EXISTS bank_dwh;
+
+CREATE TABLE IF NOT EXISTS bank_dwh.fact_transactions
 (
+    transaction_id UInt64,
     date         Date,
     customer_id  UInt32,
     account_id   UInt32,
