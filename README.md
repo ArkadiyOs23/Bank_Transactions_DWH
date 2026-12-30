@@ -1,10 +1,10 @@
 # Bank transactions DWH
 
-Star schema data warehouse for bank transaction analytics. The repository has the PostgreSQL schema, a ClickHouse version of the fact table, a sample data generator and OLAP queries. You can run the PostgreSQL part locally with Docker Compose.
+Star schema data warehouse for bank transaction analytics. An Airflow pipeline takes monthly CSV files, cleans them in PostgreSQL, loads the facts into ClickHouse and builds two data marts. Docker Compose describes the whole stack.
 
-All data is synthetic. The design comes from my coursework on data warehouses at the Financial University (2025). For this repository I split the DDL into files and added the data generator and the Docker setup.
+All data is synthetic. The design comes from my coursework on data warehouses at the Financial University (2025). For this repository I split the DDL into files, then added the data generator, the Airflow pipeline and the Docker setup.
 
-Stack: PostgreSQL 16, ClickHouse, Python 3.11 (Faker), Docker Compose.
+Stack: PostgreSQL 16, ClickHouse 25.8, Airflow 3.2, Python, Docker Compose, GitHub Actions.
 
 ## Why a separate warehouse
 
@@ -14,23 +14,19 @@ A bank's core systems handle many small transactions. Questions like "what was t
 
 ```mermaid
 flowchart LR
-    subgraph Sources
-        ABS[Core banking]
-        CRM[CRM]
-        DBO["Internet and mobile bank logs"]
-        CARD["Card processing"]
-        EXT["External sources"]
-    end
-    Sources --> ETL["ETL (Airflow, Python, SQL)"]
-    ETL --> STG[("PostgreSQL<br>staging and dimensions")]
-    STG --> DWH[("ClickHouse<br>fact_transactions")]
-    DWH --> BI["Power BI / Superset"]
-    STG --> BI
+    CSV["Monthly CSV files"] --> STG[("PostgreSQL<br>stg_transactions")]
+    STG --> PG[("PostgreSQL<br>dimensions and facts")]
+    STG --> REJ["etl_rejected"]
+    PG --> CH[("ClickHouse<br>fact_transactions")]
+    CH --> M["Data marts<br>by channel, by customer"]
+    PG --> CHECK{"Totals match?"}
+    M --> CHECK
+    CHECK --> LOG["etl_log"]
 ```
 
-This is the target design. The repository implements the schemas, the indexes, the sample data load into PostgreSQL and the queries. The Airflow pipeline is described but not coded, and Docker Compose starts PostgreSQL only.
+The CSV files stand in for an export from a core banking system. A script generates them and breaks some rows on purpose.
 
-I use two databases in the design for different jobs. Customer and account records change, so they sit in PostgreSQL with transactions and foreign keys. The fact table only grows, so ClickHouse stores it by column and partitions it by month for fast aggregation.
+The two databases do different jobs. Customer and account records change, so they sit in PostgreSQL with transactions and foreign keys. The fact table only grows, so ClickHouse keeps a copy stored by column and partitions it by month for fast aggregation.
 
 ## Data model
 
@@ -118,59 +114,106 @@ I chose a star over a snowflake because these dimensions are small and flat, so 
 - The ClickHouse table uses `PARTITION BY toYYYYMM(date)` and `ORDER BY (date, customer_id)`.
 - Foreign keys stay on the fact table because the demo is small and they catch load errors. At bank scale I would drop them and check references during the load.
 
-## Planned ETL
+## Pipeline
 
-1. Extract data from the source systems into staging without changes.
-2. Remove duplicates by business key, normalize currency codes, calculate `date_id` and reject rows that have no matching dimension.
-3. Load dimensions first, then facts in batches. Save the load time and row count so a failed run can restart without duplicates.
+The DAG `bank_dwh_monthly` runs once per month of data. On the first start Airflow catches up on 24 months, from January 2024 to December 2025, one month at a time.
 
-## Query example
+1. `extract_to_staging` copies the CSV file into `stg_transactions` as text.
+2. `transform_to_postgres` removes duplicates by `document_id`, fixes currency codes, looks up dimension keys and loads the fact table. Rows with an empty amount or an unknown account go to `etl_rejected` with the reason.
+3. `load_dimensions` refreshes the channel and customer copies in ClickHouse. Customer names stay in PostgreSQL.
+4. `load_facts` writes the month to a side table and swaps it in with `REPLACE PARTITION`, so nobody reads a half loaded month from the fact table.
+5. `build_marts` rebuilds `mart_channel_month` and `mart_customer_month` for that month.
+6. `reconcile` compares row counts and amounts in PostgreSQL, ClickHouse and both marts. If they differ, the run fails. If they match, it writes a row to `etl_log`.
 
-`sql/04_analytical_queries.sql` has 10 queries: slice, dice, drill-down, drill-through, pivot and window functions. I ran them on generated data with 500 customers and 20,000 transactions for 2024 and 2025.
+You can rerun any month. Each step replaces the data for its month, so a second run gives the same totals.
 
-Volume by channel, October 2025:
+One full load with the default settings:
 
-| channel | transaction_count | total_amount |
-|---|---|---|
-| POS Terminal | 161 | 1,848,031.71 |
-| ATM | 191 | 1,788,768.77 |
-| Internet Banking | 162 | 1,684,878.96 |
-| Mobile App | 156 | 1,469,787.86 |
-| Branch | 179 | 1,401,512.87 |
+| | rows |
+|---|---|
+| in the CSV files | 60,600 |
+| duplicates removed | 600 |
+| rejected, unknown account | 200 |
+| rejected, empty amount | 129 |
+| loaded to PostgreSQL and ClickHouse | 59,671 |
+
+I got these numbers on a local run without Docker: Airflow 3.2.2, PostgreSQL 16 and chdb, the embedded version of the ClickHouse engine. All 24 DAG runs passed, and so did the tests in `tests/`. I have not run the full Docker Compose stack yet.
+
+The workflow in `.github/workflows/pipeline.yml` is there for that check. It starts the containers, runs the tests, loads all 24 months through Airflow and compares the totals.
+
+## Query examples
+
+Rouble volume by channel in October 2025, from the ClickHouse mart:
+
+```sql
+SELECT channel_name, transactions, amount,
+       round(100 * amount / sum(amount) OVER (), 1) AS share
+FROM bank_dwh.mart_channel_month
+WHERE month = '2025-10-01' AND currency = 'RUB'
+ORDER BY amount DESC;
+```
+
+| channel_name | transactions | amount | share |
+|---|---|---|---|
+| Branch | 486 | 5,233,727.29 | 22.5 |
+| ATM | 453 | 4,634,964.37 | 19.9 |
+| POS Terminal | 463 | 4,480,410.86 | 19.3 |
+| Mobile App | 462 | 4,462,936.34 | 19.2 |
+| Internet Banking | 463 | 4,443,066.36 | 19.1 |
 
 The amounts are random. They show that the query works and say nothing about real banks.
 
+`sql/04_analytical_queries.sql` has 10 more queries for PostgreSQL: slice, dice, drill-down, drill-through, pivot and window functions.
+
 ## How to run
+
+You need Docker and about 4 GB of free memory.
 
 ```bash
 git clone https://github.com/ArkadiyOs23/Bank_Transactions_DWH.git
 cd Bank_Transactions_DWH
-
-# start PostgreSQL with the schema
-docker compose up -d
-
-# generate sample data
-pip install psycopg2-binary faker
-python data/generate_sample_data.py \
-    --dsn "postgresql://dwh_user:dwh_pass@localhost:5432/bank_dwh" \
-    --customers 500 --transactions 20000
-
-# run the queries
-psql "postgresql://dwh_user:dwh_pass@localhost:5432/bank_dwh" -f sql/04_analytical_queries.sql
+docker compose up -d --build
 ```
+
+Open http://localhost:8080 to watch the DAG. It starts by itself and loads the 24 months one by one. The web page has no login, so Compose opens the ports on localhost only.
+
+```bash
+# load history
+docker compose exec postgres psql -U dwh_user -d bank_dwh -c "SELECT * FROM etl_log ORDER BY load_month"
+
+# queries on the marts
+docker compose exec clickhouse clickhouse-client -u dwh_user --password dwh_pass
+
+# queries on PostgreSQL
+docker compose exec -T postgres psql -U dwh_user -d bank_dwh < sql/04_analytical_queries.sql
+
+# stop and delete the data
+docker compose down -v
+```
+
+`data/generate_sample_data.py` fills PostgreSQL directly, without Airflow and ClickHouse. Use it on an empty database.
 
 ## Files
 
 ```
+dags/bank_dwh_monthly.py              Airflow DAG
+etl/steps.py                          ETL steps the DAG calls
 sql/01_schema_postgresql.sql          star schema: 6 dimensions and the fact table
 sql/02_schema_clickhouse.sql          fact table for ClickHouse (MergeTree)
 sql/03_indexes_and_partitioning.sql   indexes and partitioning
-sql/04_analytical_queries.sql         OLAP queries
-data/generate_sample_data.py          sample data generator
-docker-compose.yml                    PostgreSQL with the schema
+sql/04_analytical_queries.sql         OLAP queries for PostgreSQL
+sql/05_etl_tables.sql                 staging, rejected rows and load log
+sql/06_clickhouse_marts.sql           dimension copies and data marts
+data/generate_source_files.py         monthly CSV files for the pipeline
+data/generate_sample_data.py          sample data generator for PostgreSQL
+tests/                                ETL tests and the final check
+.github/workflows/pipeline.yml        full check in Docker
+requirements-dev.txt                  packages for running the tests
+airflow/Dockerfile                    Airflow image with database drivers
+docker-compose.yml                    PostgreSQL, ClickHouse and Airflow
 ```
 
-Comments in the SQL and Python files are in Russian.
+Comments in `sql/01` to `sql/04` and in `generate_sample_data.py` are in Russian.
 
 ## License
 
