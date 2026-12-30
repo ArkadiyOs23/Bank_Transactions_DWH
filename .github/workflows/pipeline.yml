@@ -1,0 +1,39 @@
+name: pipeline
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      DWH_DSN: postgresql://dwh_user:dwh_pass@localhost:5432/bank_dwh
+      CLICKHOUSE_USER: dwh_user
+      CLICKHOUSE_PASSWORD: dwh_pass
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Start databases and load dimensions
+        run: |
+          docker compose build
+          docker compose up -d --wait postgres clickhouse
+          docker compose run --rm seed
+      - name: Test ETL steps
+        run: python -m pytest -v tests
+      - name: Clear test months from the log
+        run: docker compose exec -T postgres psql -U dwh_user -d bank_dwh -c "TRUNCATE etl_log"
+      - name: Start Airflow and load 24 months
+        run: |
+          docker compose up -d
+          python tests/wait_for_load.py
+      - name: Show DAG runs
+        run: docker compose exec -T airflow airflow dags list-runs bank_dwh_monthly
+      - name: Logs
+        if: failure()
+        run: docker compose logs --tail 300
